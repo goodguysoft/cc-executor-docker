@@ -3,6 +3,8 @@
 
 POST /v1/chat/completions  — OpenAI-compatible chat completions
 POST /v1/responses         — Stateless Codex responses
+POST /v1/images/generations — OpenAI image generation
+POST /v1/images/edits       — OpenAI image editing
 GET  /v1/models            — Available models
 GET  /health               — Health check
 
@@ -32,6 +34,7 @@ import re
 import secrets
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -41,6 +44,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import ExitStack, closing
+from http.client import HTTPException, HTTPSConnection
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -55,6 +60,11 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGES = 4
 MAX_IMAGE_PIXELS = 16_000_000
 IMAGE_FORMATS = {"image/png": ("PNG", ".png"), "image/jpeg": ("JPEG", ".jpg")}
+GENERATED_IMAGE_FORMATS = {"PNG": "png", "JPEG": "jpeg", "WEBP": "webp", "GIF": "gif"}
+MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024
+INLINE_GENERATED_IMAGE_RE = re.compile(
+    r"!\[Generated image\]\(data:image/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+\)"
+)
 WORKDIR = "/app/workdir"
 DEFAULT_CLAUDE_CONFIG_DIR = "/root/.claude"
 USER_CLAUDE_CONFIG_ROOT = "/root/.claude/users"
@@ -555,6 +565,80 @@ def _append_codex_image(part, images):
     return f"[Attached image {len(images)}]"
 
 
+def _codex_exec_output(stdout):
+    thread_id = None
+    message = ""
+    error = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "thread.started":
+            value = event.get("thread_id")
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f-]{36}", value):
+                thread_id = value
+        elif event.get("type") == "item.completed":
+            item = event.get("item", {})
+            if item.get("type") == "agent_message":
+                message = item.get("text", "")
+        elif event.get("type") == "error":
+            error = event.get("message", "")
+        elif event.get("type") == "turn.failed":
+            error = event.get("error", {}).get("message") or error
+    return thread_id, message, error
+
+
+def _inline_codex_generated_images(output, codex_home, thread_id):
+    if not thread_id:
+        return output
+    image_dir = Path(codex_home) / "generated_images" / thread_id
+    # Strip local Markdown links and keep their captions. Attachments are collected
+    # from the CLI's thread ID, so model-supplied paths never select a file.
+    output = re.sub(
+        r"!?\[([^\]\n]*)\]\(<?" + re.escape(str(image_dir)) + r"/[^\s)>]+>?\)",
+        r"\1", output,
+    )
+    remaining = MAX_GENERATED_IMAGE_BYTES
+    rendered = []
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        try:
+            root_fd = os.open(image_dir.parent, directory_flags)
+            stack.callback(os.close, root_fd)
+            thread_fd = os.open(thread_id, directory_flags, dir_fd=root_fd)
+            stack.callback(os.close, thread_fd)
+            names = sorted(os.listdir(thread_fd))
+        except OSError:
+            return output
+        for name in names:
+            if len(rendered) == MAX_IMAGES or remaining <= 0:
+                break
+            if Path(name).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=thread_fd)
+                with os.fdopen(fd, "rb") as file:
+                    info = os.fstat(file.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > remaining:
+                        continue
+                    data = file.read(remaining + 1)
+                if len(data) > remaining:
+                    continue
+                with Image.open(io.BytesIO(data), formats=list(GENERATED_IMAGE_FORMATS)) as image:
+                    mime_subtype = GENERATED_IMAGE_FORMATS[image.format]
+                    image.verify()
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                continue
+            encoded = base64.b64encode(data).decode("ascii")
+            rendered.append(f"![Generated image](data:image/{mime_subtype};base64,{encoded})")
+            remaining -= len(data)
+
+    return "\n\n".join(filter(None, [output, *rendered]))
+
+
 def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, add_dirs=None,
                sandbox="read-only", codex_config_dir=None, effort=None, web_search=False,
                images=()):
@@ -600,6 +684,7 @@ def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, ad
             "--ephemeral",
             "--ignore-user-config",
             "--ignore-rules",
+            "--json",
             "--output-last-message", tmp_path,
             "-C", effective_cwd,
             "-m", cli_model,
@@ -645,14 +730,15 @@ def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, ad
         except OSError:
             last_message = ""
 
+        thread_id, message, error = _codex_exec_output(result.stdout)
+        output = last_message or message
         if result.returncode == 0:
-            return True, last_message or result.stdout.strip(), None
+            return True, _inline_codex_generated_images(output, env["CODEX_HOME"], thread_id), None
 
         print(f"[ERROR] codex returncode={result.returncode}", file=sys.stderr)
         print(f"[ERROR] codex stderr={result.stderr.strip()[:500]}", file=sys.stderr)
-        print(f"[ERROR] codex stdout={result.stdout.strip()[:200]}", file=sys.stderr)
-        err = result.stderr.strip() or result.stdout.strip() or "codex CLI failed"
-        return False, last_message or result.stdout.strip(), err[:2000]
+        err = error or result.stderr.strip() or "codex CLI failed"
+        return False, output, err[:2000]
     except subprocess.TimeoutExpired:
         return False, "", "timeout"
     except FileNotFoundError:
@@ -1207,6 +1293,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_chat_completions()
         elif self.path == "/v1/responses":
             self._handle_responses()
+        elif self.path in ("/v1/images/generations", "/v1/images/edits"):
+            self._handle_openai_images()
         elif self.path == "/admin/credentials":
             self._handle_set_credentials()
         elif self.path == "/admin/oauth/start":
@@ -1639,16 +1727,30 @@ class Handler(BaseHTTPRequestHandler):
         except (json.JSONDecodeError, ValueError):
             return None
 
-    def _read_query_json(self):
+    def _read_query_body(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
             if length < 0:
                 raise ValueError
-            if length > MAX_QUERY_BODY_BYTES:
-                self.close_connection = True
-                self._query_error("Request body must be at most 16 MiB", status=413)
-                return None
-            body = json.loads(self.rfile.read(length))
+        except ValueError:
+            self._query_error("Invalid Content-Length")
+            return None
+        if length > MAX_QUERY_BODY_BYTES:
+            self.close_connection = True
+            self._query_error("Request body must be at most 16 MiB", status=413)
+            return None
+        payload = self.rfile.read(length)
+        if len(payload) != length:
+            self._query_error("Incomplete request body")
+            return None
+        return payload
+
+    def _read_query_json(self):
+        payload = self._read_query_body()
+        if payload is None:
+            return None
+        try:
+            body = json.loads(payload)
             if not isinstance(body, dict):
                 raise ValueError
             return body
@@ -1660,6 +1762,80 @@ class Handler(BaseHTTPRequestHandler):
         self._json_response(status, {"error": {
             "message": message, "type": "invalid_request_error",
         }})
+
+    def _handle_openai_images(self):
+        if not self._check_auth():
+            self._json_response(401, {"error": {
+                "message": "Invalid API key", "type": "authentication_error",
+            }})
+            return
+
+        content_type = "application/json"
+        accept = "application/json"
+        if self.path == "/v1/images/edits" and self.headers.get_content_type() == "multipart/form-data":
+            if not self.headers.get_boundary():
+                self._query_error("Missing multipart boundary")
+                return
+            # Preserve the form fields, repeated image parts, and boundary byte for byte.
+            content_type = self.headers["Content-Type"]
+            accept = "*/*"
+            payload = self._read_query_body()
+            if payload is None:
+                return
+        else:
+            body = self._read_query_json()
+            if body is None:
+                return
+            try:
+                payload = json.dumps(body, allow_nan=False).encode("utf-8")
+            except ValueError:
+                self._query_error("Expected a valid JSON image request")
+                return
+            if body.get("stream") is True:
+                accept = "text/event-stream"
+
+        api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            self._json_response(503, {"error": {
+                "message": "The Images API requires a server-side OPENAI_API_KEY",
+                "type": "server_error",
+            }})
+            return
+
+        with closing(HTTPSConnection("api.openai.com", timeout=TIMEOUT)) as connection:
+            try:
+                connection.request("POST", self.path, body=payload, headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": content_type,
+                    "Accept": accept,
+                })
+                response = connection.getresponse()
+            except TimeoutError:
+                self._json_response(504, {"error": {
+                    "message": "The OpenAI Images API timed out", "type": "server_error",
+                }})
+                return
+            except (OSError, HTTPException):
+                self._json_response(502, {"error": {
+                    "message": "Could not reach the OpenAI Images API", "type": "server_error",
+                }})
+                return
+
+            with response:
+                self.close_connection = True
+                try:
+                    self.send_response(response.status)
+                    for header in ("Content-Type", "Content-Encoding", "Content-Length",
+                                   "Cache-Control", "Retry-After", "X-Request-ID"):
+                        value = response.getheader(header)
+                        if value is not None:
+                            self.send_header(header, value)
+                    self.end_headers()
+                    # read1 relays available bytes without waiting for a full buffer during SSE.
+                    while chunk := response.read1(64 * 1024):
+                        self.wfile.write(chunk)
+                except (OSError, HTTPException):
+                    self.log_error("Images API response interrupted")
 
     # ── /v1/chat/completions ──
 
@@ -1747,6 +1923,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("User message content must be text or a list of parts")
                     user_parts.append(content)
                 elif role == "assistant":
+                    if provider == "codex" and isinstance(content, str):
+                        content = INLINE_GENERATED_IMAGE_RE.sub("[Generated image]", content)
                     user_parts.append(f"[Previous assistant response: {content}]")
         except ValueError as exc:
             self._query_error(str(exc))
@@ -1985,6 +2163,8 @@ class Handler(BaseHTTPRequestHandler):
                 content = "\n".join(parts)
             if not isinstance(content, str):
                 raise ValueError("Message content must be text")
+            if role == "assistant":
+                content = INLINE_GENERATED_IMAGE_RE.sub("[Generated image]", content)
             messages.append(f"{role}: {content}")
         return "\n\n".join(messages)
 
@@ -2192,6 +2372,8 @@ def main():
     print(f"cc-executor listening on {HOST}:{PORT} (threaded)", file=sys.stderr)
     print(f"  POST /v1/chat/completions", file=sys.stderr)
     print("  POST /v1/responses", file=sys.stderr)
+    print("  POST /v1/images/generations", file=sys.stderr)
+    print("  POST /v1/images/edits", file=sys.stderr)
     print(f"  GET  /v1/models", file=sys.stderr)
     print(f"  GET  /health", file=sys.stderr)
     try:

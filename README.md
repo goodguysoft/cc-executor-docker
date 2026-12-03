@@ -15,6 +15,8 @@ auth or API-key fallback where supported.
 |--------|------|------|-------------|
 | POST | `/v1/chat/completions` | Bearer | OpenAI-compatible chat completions |
 | POST | `/v1/responses` | Bearer | Stateless Codex responses |
+| POST | `/v1/images/generations` | Bearer | Generate images through the OpenAI Images API |
+| POST | `/v1/images/edits` | Bearer | Generate an image using one or more reference images |
 | GET | `/v1/models` | Bearer | List available models |
 | GET | `/health` | None | Health check |
 | GET | `/admin/status` | Bearer | Proxy `claude auth status` → `{loggedIn, authMethod, apiProvider}` |
@@ -214,8 +216,9 @@ is `claude`.
 |----------|---------|-------------|
 | `CC_API_KEY` | (required) | Bearer token for API authentication |
 | `CC_PORT` | `9100` | Host port mapping |
-| `CC_TIMEOUT` | `300` | CLI execution timeout (seconds) |
+| `CC_TIMEOUT` | `300` | CLI execution timeout and Images API socket timeout (seconds) |
 | `CODEX_API_KEY` | unset | Optional Codex/OpenAI API key fallback. When set, it is passed to Codex as both `CODEX_API_KEY` and `OPENAI_API_KEY`. |
+| `OPENAI_API_KEY` | unset | Server-side OpenAI API key for the Images API routes |
 | `CODEX_DEFAULT_MODEL` | `gpt-5.5` | CLI model used by `model: "codex/default"`. |
 | `CC_CODEX_ALLOW_DANGER_FULL_ACCESS` | `false` | Enables `codex_sandbox: "danger-full-access"` only when set to `true`. **See the security note below before enabling.** |
 | `CC_CODEX_REQUIRE_USER_AUTH` | `false` | When `true`, disables shared `CODEX_API_KEY` fallback for Codex status and generation. Use `true` for web deployments with per-user ChatGPT login. |
@@ -408,6 +411,64 @@ limited to 16 MiB, including base64 overhead. Omit `detail` or use `auto`.
 Remote URLs and file IDs are unsupported. Resend any images needed for a
 follow-up request. The server attaches images in encounter order and removes
 the temporary files after the Codex invocation.
+
+### Generate and edit images
+
+When Codex generates an image inside a chat, cc-executor embeds the raster
+image in the assistant reply as a base64 Markdown image. This works across
+hosts because the chat client receives the image bytes in the response.
+The proxy includes up to four images from the current Codex thread, with a
+10 MiB combined limit before base64 encoding.
+
+Set `OPENAI_API_KEY` in the Compose environment file and recreate the service.
+If you deploy with `setup-codex-docker.sh`, add the key to its `data/.env`
+and rerun the setup command. The API key belongs to the OpenAI project billed
+for generation. Clients authenticate to cc-executor with the proxy's
+`CC_API_KEY`.
+
+```bash
+curl -sS http://127.0.0.1:9100/v1/images/generations \
+  -H "Authorization: Bearer $CC_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-image-2",
+    "prompt": "A watercolor painting of a lighthouse at dawn",
+    "size": "1024x1024"
+  }'
+```
+
+The endpoint forwards the [OpenAI Images API request
+fields](https://developers.openai.com/api/reference/resources/images/methods/generate)
+and returns the upstream response, including `data[].b64_json` for GPT Image
+models. To receive server-sent events, set `"stream": true` and run curl
+with `--no-buffer`. OpenAI validates options against the requested model.
+
+For an image based on an uploaded photo, use `/v1/images/edits` with
+[the OpenAI edit request format](https://developers.openai.com/api/reference/resources/images/methods/edit).
+The proxy accepts JSON and multipart forms for edits. The total request body
+limit is 16 MiB.
+
+```bash
+curl -sS http://127.0.0.1:9100/v1/images/edits \
+  -H "Authorization: Bearer $CC_API_KEY" \
+  -F 'model=gpt-image-2' \
+  -F 'image[]=@reference.png' \
+  -F 'prompt=Create a watercolor portrait based on this photo'
+```
+
+For Open WebUI, add an **OpenAI compatible** image connection under
+**Admin Panel → Settings → Images & Videos**. Use the cc-executor base URL
+ending in `/v1` that Open WebUI can reach, enter `CC_API_KEY` as the connection
+key, and explicitly list an image model available to your OpenAI project,
+such as `gpt-image-2`. Enable **Generate** and **Edit** for the connection
+and turn on **Image Generation** and **Image Edit** in the admin settings.
+
+With a Codex chat model selected, set **Function Calling** to **Legacy**
+in the chat's advanced controls. Open the **+** menu in the composer and
+turn on **Image** before sending your prompt. Attach a reference photo in
+that message to use the edit route. Legacy mode lets Open WebUI call the
+image backend directly. Ordinary chat requests with photo attachments ask
+Codex to analyze those images and return text.
 
 ### Tool-enabled modes
 
