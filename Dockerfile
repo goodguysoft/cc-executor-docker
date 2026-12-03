@@ -2,7 +2,7 @@ FROM node:24-slim
 
 RUN npm install -g @anthropic-ai/claude-code @openai/codex && \
     apt-get update && \
-    apt-get install -y --no-install-recommends python3 ca-certificates && \
+    apt-get install -y --no-install-recommends python3 python3-pil ca-certificates && \
     update-ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 

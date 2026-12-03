@@ -14,6 +14,7 @@ auth or API-key fallback where supported.
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | `/v1/chat/completions` | Bearer | OpenAI-compatible chat completions |
+| POST | `/v1/responses` | Bearer | Stateless Codex responses |
 | GET | `/v1/models` | Bearer | List available models |
 | GET | `/health` | None | Health check |
 | GET | `/admin/status` | Bearer | Proxy `claude auth status` → `{loggedIn, authMethod, apiProvider}` |
@@ -367,10 +368,51 @@ structured clients can detect it without string-matching:
 Clients that strictly validate against the OpenAI schema will simply ignore
 the extra `fallback` key.
 
+### Codex image inputs
+
+Send a question and one or more screenshots in the same JSON request with a
+vision-capable `codex/*` model. For `POST /v1/chat/completions`, use `image_url`
+in a user message.
+
+```json
+{
+  "model": "codex/default",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "What error is shown in this screenshot?"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,<encoded file>"}}
+    ]
+  }]
+}
+```
+
+For `POST /v1/responses`, use `input_image` with a string `image_url`.
+
+```json
+{
+  "model": "codex/default",
+  "input": [{
+    "role": "user",
+    "content": [
+      {"type": "input_text", "text": "What error is shown in this screenshot?"},
+      {"type": "input_image", "image_url": "data:image/png;base64,<encoded file>", "detail": "auto"}
+    ]
+  }]
+}
+```
+
+Use base64 data URLs for static PNG or JPEG files. Each request can contain up
+to four images, each up to 5 MiB and 16 megapixels. The entire JSON request is
+limited to 16 MiB, including base64 overhead. Omit `detail` or use `auto`.
+Remote URLs and file IDs are unsupported. Resend any images needed for a
+follow-up request. The server attaches images in encounter order and removes
+the temporary files after the Codex invocation.
+
 ### Tool-enabled modes
 
-By default, `/v1/chat/completions` is text-only — single-shot prompt in / model
-text out. For workloads where one Claude response is too small
+By default, `/v1/chat/completions` returns the model's text. For workloads where
+one Claude response is too small
 (e.g. cleaning up a 900K-token YouTube transcript whose output runs into the
 millions of tokens), there are two opt-in tool-enabled modes:
 

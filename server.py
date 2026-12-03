@@ -2,7 +2,7 @@
 """cc-executor — Claude Code and Codex CLI HTTP proxy (OpenAI-compatible API).
 
 POST /v1/chat/completions  — OpenAI-compatible chat completions
-POST /v1/responses         — Stateless Codex text responses
+POST /v1/responses         — Stateless Codex responses
 GET  /v1/models            — Available models
 GET  /health               — Health check
 
@@ -23,7 +23,9 @@ Admin (Bearer-protected):
 
 import atexit
 import base64
+import binascii
 import hashlib
+import io
 import json
 import os
 import re
@@ -42,10 +44,17 @@ import uuid
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
+from PIL import Image
+
 HOST = os.environ.get("CC_EXECUTOR_HOST", "0.0.0.0")
 PORT = int(os.environ.get("CC_EXECUTOR_PORT", "9100"))
 API_KEY = os.environ.get("CC_API_KEY", "")
 TIMEOUT = int(os.environ.get("CC_TIMEOUT", "300"))
+MAX_QUERY_BODY_BYTES = 16 * 1024 * 1024
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGES = 4
+MAX_IMAGE_PIXELS = 16_000_000
+IMAGE_FORMATS = {"image/png": ("PNG", ".png"), "image/jpeg": ("JPEG", ".jpg")}
 WORKDIR = "/app/workdir"
 DEFAULT_CLAUDE_CONFIG_DIR = "/root/.claude"
 USER_CLAUDE_CONFIG_ROOT = "/root/.claude/users"
@@ -505,8 +514,50 @@ def _run_claude(cli_model, prompt, system_prompt=None, max_turns=None, allowed_t
         _cleanup_session_file(session_id, cwd=effective_cwd, claude_config_dir=effective_config_dir)
 
 
+def _append_codex_image(part, images):
+    """Validate an inline image and label its position in the flattened prompt."""
+    if len(images) >= MAX_IMAGES:
+        raise ValueError(f"At most {MAX_IMAGES} images are supported per request")
+    if part.get("file_id") is not None:
+        raise ValueError("Image file IDs are unsupported. Send an inline data URL.")
+    if part.get("detail", "auto") != "auto":
+        raise ValueError("Only image detail=auto is supported")
+    url = part.get("image_url")
+    if not isinstance(url, str):
+        raise ValueError("An image URL must be a base64 PNG or JPEG data URL")
+    header, separator, encoded = url.partition(",")
+    mime_type = header.removeprefix("data:").removesuffix(";base64")
+    if not separator or mime_type not in IMAGE_FORMATS or header != f"data:{mime_type};base64":
+        raise ValueError("An image URL must be a base64 PNG or JPEG data URL")
+    if len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+        raise ValueError("Each image must be at most 5 MiB")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("Invalid base64 image data") from exc
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Each image must be at most 5 MiB")
+
+    image_format, suffix = IMAGE_FORMATS[mime_type]
+    try:
+        with Image.open(io.BytesIO(data), formats=[image_format]) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ValueError("Each image must be at most 16 megapixels")
+            if getattr(image, "is_animated", False):
+                raise ValueError("Only static images are supported")
+            image.load()
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Each image must be at most 16 megapixels") from exc
+    except (OSError, SyntaxError) as exc:
+        raise ValueError("Invalid image data for the declared media type") from exc
+
+    images.append((suffix, data))
+    return f"[Attached image {len(images)}]"
+
+
 def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, add_dirs=None,
-               sandbox="read-only", codex_config_dir=None, effort=None, web_search=False):
+               sandbox="read-only", codex_config_dir=None, effort=None, web_search=False,
+               images=()):
     """Run codex CLI with stdin prompt and return its last-message output."""
     effective_cwd = cwd or WORKDIR
     effective_timeout = timeout if timeout is not None else TIMEOUT
@@ -536,6 +587,7 @@ def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, ad
             )
 
     tmp_path = None
+    image_dir = None
     try:
         tmp = tempfile.NamedTemporaryFile(prefix="codex-last-", suffix=".txt", delete=False)
         tmp_path = tmp.name
@@ -564,6 +616,16 @@ def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, ad
             cmd += ["-c", f"model_reasoning_effort={effort}"]
         if web_search:
             cmd += ["-c", "tools.web_search=true"]
+        if images:
+            image_dir = tempfile.TemporaryDirectory(prefix="codex-images-")
+            for index, (suffix, data) in enumerate(images, start=1):
+                path = Path(image_dir.name) / f"image-{index}{suffix}"
+                path.write_bytes(data)
+                cmd.append(f"--image={path}")
+            prompt = (
+                "The attached images are numbered in attachment order, starting at 1.\n\n"
+                + prompt
+            )
         cmd.append("-")
 
         print(f"[DEBUG] cmd={' '.join(cmd)} cwd={effective_cwd} timeout={effective_timeout}",
@@ -598,6 +660,8 @@ def _run_codex(cli_model, prompt, system_prompt=None, cwd=None, timeout=None, ad
     except Exception as exc:
         return False, "", str(exc)
     finally:
+        if image_dir:
+            image_dir.cleanup()
         if tmp_path:
             try:
                 os.unlink(tmp_path)
@@ -1575,6 +1639,28 @@ class Handler(BaseHTTPRequestHandler):
         except (json.JSONDecodeError, ValueError):
             return None
 
+    def _read_query_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if length < 0:
+                raise ValueError
+            if length > MAX_QUERY_BODY_BYTES:
+                self.close_connection = True
+                self._query_error("Request body must be at most 16 MiB", status=413)
+                return None
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError
+            return body
+        except ValueError:
+            self._query_error("Expected a JSON object")
+            return None
+
+    def _query_error(self, message, status=400):
+        self._json_response(status, {"error": {
+            "message": message, "type": "invalid_request_error",
+        }})
+
     # ── /v1/chat/completions ──
 
     def _handle_chat_completions(self):
@@ -1582,9 +1668,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json_response(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
             return
 
-        body = self._read_json()
+        body = self._read_query_json()
         if body is None:
-            self._json_response(400, {"error": {"message": "Invalid JSON", "type": "invalid_request_error"}})
             return
 
         provider, cli_model, model_error = _resolve_provider_and_model(body)
@@ -1605,7 +1690,7 @@ class Handler(BaseHTTPRequestHandler):
         reasoning_effort = _normalize_reasoning_effort(body.get("reasoning_effort"))
         web_search = bool(body.get("web_search", False))
 
-        if not messages:
+        if not isinstance(messages, list) or not messages:
             self._json_response(400, {"error": {"message": "messages is required", "type": "invalid_request_error"}})
             return
 
@@ -1627,19 +1712,45 @@ class Handler(BaseHTTPRequestHandler):
         # Extract system prompt and user messages
         system_prompt = None
         user_parts = []
-        for msg in messages:
-            role = msg.get("role", "")
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                content = " ".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"
-                )
-            if role == "system":
-                system_prompt = content
-            elif role == "user":
-                user_parts.append(content)
-            elif role == "assistant":
-                user_parts.append(f"[Previous assistant response: {content}]")
+        images = []
+        try:
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    raise ValueError("Each message must be an object")
+                role = msg.get("role", "")
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    parts = []
+                    for part in content:
+                        if not isinstance(part, dict):
+                            raise ValueError("Each message content part must be an object")
+                        if part.get("type") == "text":
+                            part_text = part.get("text", "")
+                            if not isinstance(part_text, str):
+                                raise ValueError("Text parts must contain a string")
+                            parts.append(part_text)
+                        elif part.get("type") == "image_url":
+                            if provider != "codex" or role != "user":
+                                raise ValueError("Images require a user message and the Codex provider")
+                            image_url = part.get("image_url")
+                            if not isinstance(image_url, dict):
+                                raise ValueError("image_url must be an object with a url field")
+                            parts.append(_append_codex_image({
+                                "image_url": image_url.get("url"),
+                                "detail": image_url.get("detail", "auto"),
+                            }, images))
+                    content = " ".join(parts)
+                if role == "system":
+                    system_prompt = content
+                elif role == "user":
+                    if not isinstance(content, str):
+                        raise ValueError("User message content must be text or a list of parts")
+                    user_parts.append(content)
+                elif role == "assistant":
+                    user_parts.append(f"[Previous assistant response: {content}]")
+        except ValueError as exc:
+            self._query_error(str(exc))
+            return
 
         prompt = "\n\n".join(user_parts)
 
@@ -1655,6 +1766,7 @@ class Handler(BaseHTTPRequestHandler):
                 body_cwd=body_cwd,
                 body_add_dirs=body_add_dirs,
                 web_search=web_search,
+                images=images,
             )
             return
 
@@ -1791,10 +1903,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json_response(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
             return
 
-        body = self._read_json()
+        body = self._read_query_json()
+        if body is None:
+            return
         try:
-            if not isinstance(body, dict):
-                raise ValueError("Expected a JSON object")
             unsupported = body.keys() - {
                 "model", "input", "instructions", "reasoning", "stream",
                 "store", "tools", "previous_response_id", "text",
@@ -1829,7 +1941,8 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 raise ValueError("Only supported reasoning.effort values are accepted")
 
-            prompt = self._responses_prompt(body.get("input"))
+            images = []
+            prompt = self._responses_prompt(body.get("input"), images)
         except ValueError as exc:
             self._json_response(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             return
@@ -1839,32 +1952,37 @@ class Handler(BaseHTTPRequestHandler):
             model=model, cli_model=None, prompt=prompt, system_prompt=instructions,
             output_files_mode=False, request_timeout=None, body_cwd=None,
             body_add_dirs=None, responses_api=True, stream=body.get("stream", False),
+            images=images,
         )
 
     @staticmethod
-    def _responses_prompt(value):
+    def _responses_prompt(value, images):
         if isinstance(value, str) and value.strip():
             return value
         if not isinstance(value, list) or not value:
-            raise ValueError("input must be non-empty text or a list of text messages")
+            raise ValueError("input must be non-empty text or a list of messages")
 
         messages = []
         for item in value:
             if not isinstance(item, dict) or item.get("type", "message") != "message":
-                raise ValueError("Only text message inputs are supported")
+                raise ValueError("Only message inputs are supported")
             role = item.get("role")
             if role not in ("system", "developer", "user", "assistant"):
                 raise ValueError("Invalid input message role")
             content = item.get("content")
             if isinstance(content, list):
                 expected_type = "output_text" if role == "assistant" else "input_text"
-                if any(
-                    not isinstance(part, dict) or part.get("type") != expected_type
-                    or not isinstance(part.get("text"), str)
-                    for part in content
-                ):
-                    raise ValueError("Only text message content is supported")
-                content = "\n".join(part["text"] for part in content)
+                parts = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        raise ValueError("Each message content part must be an object")
+                    if part.get("type") == expected_type and isinstance(part.get("text"), str):
+                        parts.append(part["text"])
+                    elif part.get("type") == "input_image" and role == "user":
+                        parts.append(_append_codex_image(part, images))
+                    else:
+                        raise ValueError("Expected text or an input_image in a user message")
+                content = "\n".join(parts)
             if not isinstance(content, str):
                 raise ValueError("Message content must be text")
             messages.append(f"{role}: {content}")
@@ -1917,7 +2035,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_codex_chat(self, body, model, cli_model, prompt, system_prompt,
                            output_files_mode, request_timeout, body_cwd, body_add_dirs, web_search=False,
-                           *, responses_api=False, stream=False):
+                           *, responses_api=False, stream=False, images=()):
         config_dir = self._codex_config_dir_from_request(body)
         if not config_dir:
             return
@@ -2005,6 +2123,7 @@ class Handler(BaseHTTPRequestHandler):
                 codex_config_dir=config_dir,
                 effort=reasoning_effort,
                 web_search=web_search,
+                images=images,
             )
 
             if not ok:
